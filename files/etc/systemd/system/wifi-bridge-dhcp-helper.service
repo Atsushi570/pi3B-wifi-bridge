@@ -1,0 +1,16 @@
+[Unit]
+Description=DHCP relay from eth0 to the upstream (UniFi) DHCP server
+After=wifi-bridge.service
+Wants=wifi-bridge.service
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/default/wifi-bridge
+# DHCP_RELAY_TARGET is "-s <server>" or "-b <wlan if>" (set by setup.sh).
+# -i limits listening to eth0 so requests from the Wi-Fi side are not relayed.
+ExecStart=/usr/sbin/dhcp-helper -d -i ${ETH_IF} $DHCP_RELAY_TARGET
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

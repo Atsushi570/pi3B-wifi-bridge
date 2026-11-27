@@ -1,0 +1,14 @@
+[Unit]
+Description=Wi-Fi to Ethernet pseudo bridge (parprouted / proxy ARP)
+Wants=network-online.target
+After=network-online.target NetworkManager.service
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/default/wifi-bridge
+ExecStart=/usr/local/sbin/wifi-bridge.sh
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,4 @@
+# Secrets (SSID / passphrase). Only .env.example is committed.
+.env
+*.env
+!.env.example
