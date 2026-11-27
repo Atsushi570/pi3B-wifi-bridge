@@ -19,6 +19,10 @@ Wi-Fi のクライアントは、自分以外の MAC アドレスを送信元に
 
 `eth0` には `wlan0` と同じ IPv4 アドレスを /32 で載せる。parprouted と dhcp-helper が `eth0` 側で動くにはアドレスが要るが、サブネットごと載せると経路が重複するので /32 にしている。`wlan0` のアドレスが変わったら `wifi-bridge.sh` が追従し、parprouted と dhcp-helper を再起動する。
 
+parprouted は、下流の機器が出した ARP を見て初めてその機器を覚える。固定 IP の PLC やセンサーのように自分からほとんど通信しない機器は、覚えられるまで上流から届かない。ブリッジを張り直すたびに覚えた機器はリセットされるので、`wifi-bridge.sh` は parprouted を起動した直後と、その後 `DOWNSTREAM_SCAN_INTERVAL` 秒（既定 300 秒）ごとに、`arp-scan` で eth0 側のアドレス範囲を走査する。答えた機器はその場で parprouted に覚えられる。`/22` の 1,024 アドレスでも数秒で終わり、問い合わせは eth0 の外に出ない。
+
+機器を探す通信は別の仕組みで通す。ECHONET Lite（KOIZUMI やパナソニックの照明・家電）や SSDP（UPnP）は、アプリがブロードキャストやマルチキャストで呼びかけ、機器がユニキャストで答える。ブリッジはユニキャストしか運ばないので、呼びかけが LAN ケーブル側に届かず、アプリから機器が見えない。そこで `wifi-bridge-bcast-relay.py` が、`BCAST_RELAY_PORTS` に挙げたポート宛ての UDP ブロードキャストとマルチキャストを、反対側のインターフェースへ写す。IP パケットは送信元アドレスも含めて書き換えず、Ethernet ヘッダだけを付け替える。そのため機器はアプリへ直接答えられ、その返事はブリッジをそのまま通る。Pi 自身が送ったフレームは写さないので、ループはしない。
+
 `wifi-bridge.sh` は 5GHz 接続の見張りも兼ねる。NetworkManager は認証に一度失敗した接続を自動接続の対象から外すので、Imager が作った予備の接続（2.4GHz でもつながる）に落ちると、そのまま戻らない。そこで、予備の接続を使っているあいだは `UPLINK_RETRY_INTERVAL` 秒（既定 600 秒）ごとにスキャン結果を見て、5GHz の SSID が見えていれば `wifi-bridge-uplink` に切り替え直す。見えていなければ何もしないので、5GHz の AP が止まっているときに毎回切断が起きることはない。
 
 ## 配線
@@ -56,7 +60,7 @@ sudo ./status.sh   # 状態を確認する
 
 `setup.sh` は次を順に行う。何度実行しても同じ状態に収束するので、`.env` を変えたら再実行すればよい。
 
-1. `parprouted` `dhcp-helper` `iw` を入れ、パッケージ標準の `dhcp-helper.service` を止めて mask する（全インターフェースで中継してしまうため）
+1. `parprouted` `dhcp-helper` `iw` `arp-scan` を入れ、パッケージ標準の `dhcp-helper.service` を止めて mask する（全インターフェースで中継してしまうため）
 2. `raspi-config` で Wi-Fi の国コードを `JP` にする
 3. `/etc/default/wifi-bridge` を生成し、`wifi-bridge.sh` と systemd ユニット、`ip_forward` の sysctl を配置する
 4. NetworkManager に `eth0` を管理させないようにし、`wlan0` 用の接続 `wifi-bridge-uplink` を keyfile で書く（5GHz 固定・省電力オフ・優先度 100）
@@ -78,6 +82,9 @@ Wi-Fi 経由の SSH で実行すると、接続先の切り替えで一度切れ
 | `ENABLE_MDNS_REFLECTOR` | `false` | `true` で avahi-daemon を mDNS リフレクタとして動かす |
 | `CHECK_INTERVAL` | `10` | `wlan0` のアドレス変化を確認する間隔（秒） |
 | `WLAN_ADDRESS` / `WLAN_GATEWAY` / `WLAN_DNS` | 空（DHCP） | Pi の `wlan0` のアドレスを固定するときに、`192.168.68.15/22` のような CIDR 形式で書く。DNS が空ならゲートウェイを使う |
+| `DOWNSTREAM_SCAN_INTERVAL` | `300` | eth0 側を ARP で走査する間隔（秒）。`0` で止める |
+| `BCAST_RELAY_PORTS` | `3610 1900` | ブロードキャスト・マルチキャストを中継する UDP ポート。3610 は ECHONET Lite、1900 は SSDP。空にすると中継しない |
+| `BCAST_RELAY_GROUPS` | `224.0.23.0 239.255.255.250` | 参加して中継するマルチキャストグループ（ECHONET Lite と SSDP） |
 | `UPLINK_RETRY_INTERVAL` | `600` | 予備の接続に落ちたとき、5GHz の接続に戻れるか試す間隔（秒） |
 | `CPU_MAX_FREQ` | 空（`.env.example` では `900`） | CPU の最大クロック（MHz）。`config.txt` に書くので再起動が要る |
 | `DISABLE_BLUETOOTH` | `false`（`.env.example` では `true`） | Bluetooth を止める。ブリッジでは使わない |
@@ -96,12 +103,15 @@ SSID やパスフレーズに `\` や `;` を含む場合、NetworkManager の k
 | `status.sh` | 国コード・リンク状態・アドレス・ホストルート・サービス状態・ログをまとめて表示する |
 | `.env.example` | `.env` のテンプレート。`.env` 自体は `.gitignore` 済み |
 | `files/usr/local/sbin/wifi-bridge.sh` | `wlan0` のアドレスを `eth0` に複製し、parprouted を監視・再起動する常駐スクリプト |
-| `files/etc/systemd/system/*.service` | 上記スクリプトと dhcp-helper の systemd ユニット |
+| `files/usr/local/sbin/wifi-bridge-bcast-relay.py` | 機器探しのブロードキャスト・マルチキャストを両側に写す中継プログラム |
+| `files/etc/systemd/system/*.service` | 上記 2 つのプログラムと dhcp-helper の systemd ユニット |
 | `files/etc/sysctl.d/90-wifi-bridge.conf` | `net.ipv4.ip_forward = 1` |
 
 ## 動かないとき
 
 - **下流の端末に IP が来ない** → `journalctl -u wifi-bridge-dhcp-helper` で中継のログを見る。ブロードキャストが届かない環境なら `.env` の `DHCP_SERVER` に UniFi GW の IP を入れて `setup.sh` を再実行する
+- **下流の固定 IP の機器に上流から届かない** → `journalctl -u wifi-bridge` に「scanned … host(s) answered」が出ているか、`ip -4 route show dev eth0` にその機器のアドレスがあるかを見る。無ければ、その機器が ARP に答えていないか、Pi と違うサブネットに設定されている
+- **アプリから下流の機器が見つからない**（IP は取れていて ping は通る） → アプリの検索がブロードキャストかマルチキャストで、そのポートが中継されていない。上の「制約」の手順で使われたポートを調べて `BCAST_RELAY_PORTS` に足す
 - **IP は来るが通信できない** → `sudo ./status.sh` で、`eth0` に /32 のアドレスが載っているか、端末あてのホストルート（`192.168.1.x dev eth0`）があるか、`ip_forward = 1` かを確認する
 - **5GHz につながらない** → `iw reg get` が `country JP` になっているかを見る。`00`（未設定）のままだと 5GHz の多くのチャネルが使えない
 - **CPU が 600MHz から上がらない** → `vcgencmd get_throttled` の下位の桁が `0x5` なら電圧不足で絞られている。電源アダプタ（5V/2.5A 以上）と USB ケーブルを替える。`0x0` になれば解消している
@@ -112,7 +122,7 @@ SSID やパスフレーズに `\` や `;` を含む場合、NetworkManager の k
 ## 制約
 
 - **IPv4 のみ**。IPv6 の RA や DHCPv6 は下流へ届かないので、下流の端末は IPv4 だけで通信する
-- **ブロードキャスト・マルチキャストは基本的に越えない**。mDNS（`.local` やプリンタ・AirPlay の発見）が要るときは `ENABLE_MDNS_REFLECTOR=true` にする。Wake-on-LAN や独自のブロードキャストを使う機器は動かない
+- **ブロードキャスト・マルチキャストは、指定したものしか越えない**。越えるのは `BCAST_RELAY_PORTS` のポート（既定は ECHONET Lite と SSDP）と、`ENABLE_MDNS_REFLECTOR=true` にしたときの mDNS だけ。ほかの仕組みで機器を探すアプリなら、Pi で `tcpdump -n -i wlan0 'udp and (ether broadcast or ether multicast)'` を流しながらアプリで検索し、使われたポートを `BCAST_RELAY_PORTS` に足す。Wake-on-LAN は通らない
 - **速度は実測で数十〜100Mbps 程度の見込み**。Pi 3B+ の有線LANは USB 2.0 経由で実効 300Mbps 前後が上限で、内蔵 Wi-Fi はそれより遅い
 - **UniFi で下流端末を MAC ごとに識別・制御する機能は効きにくい**。上流から見える MAC がラズパイのものになるため
 - 2026-11-18 に Pi 3B+（Debian 13 trixie）で、上流側の接続・サービスの自動起動・再起動後の復帰を確認した。2026-11-27 に UniFi（U7 Lite、5GHz 36ch）配下で、下流の機器 2 台に上流から ping が通ること、固定 IP、2.4GHz に落ちたあと 5GHz に自動で戻ることを確認した

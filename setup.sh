@@ -40,6 +40,9 @@ WLAN_ADDRESS="${WLAN_ADDRESS:-}"
 WLAN_GATEWAY="${WLAN_GATEWAY:-}"
 WLAN_DNS="${WLAN_DNS:-$WLAN_GATEWAY}"
 UPLINK_RETRY_INTERVAL="${UPLINK_RETRY_INTERVAL:-600}"
+DOWNSTREAM_SCAN_INTERVAL="${DOWNSTREAM_SCAN_INTERVAL:-300}"
+BCAST_RELAY_PORTS="${BCAST_RELAY_PORTS-3610 1900}"
+BCAST_RELAY_GROUPS="${BCAST_RELAY_GROUPS-224.0.23.0 239.255.255.250}"
 
 case "$WIFI_BAND" in a|bg|"") ;; *) die "WIFI_BAND must be a, bg or empty";; esac
 if [[ -n "$WLAN_ADDRESS" ]]; then
@@ -50,7 +53,7 @@ fi
 command -v nmcli >/dev/null || die "NetworkManager (nmcli) not found; Raspberry Pi OS Bookworm or later is required"
 
 log "Installing packages"
-pkgs=(parprouted dhcp-helper iw)
+pkgs=(parprouted dhcp-helper iw arp-scan)
 [[ "$ENABLE_MDNS_REFLECTOR" == "true" ]] && pkgs+=(avahi-daemon)
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -q
@@ -84,6 +87,9 @@ DHCP_RELAY_TARGET="$relay_target"
 UPLINK_CONN=$NM_CONN_ID
 UPLINK_BAND=$WIFI_BAND
 UPLINK_RETRY_INTERVAL=$UPLINK_RETRY_INTERVAL
+DOWNSTREAM_SCAN_INTERVAL=$DOWNSTREAM_SCAN_INTERVAL
+BCAST_RELAY_PORTS="$BCAST_RELAY_PORTS"
+BCAST_RELAY_GROUPS="$BCAST_RELAY_GROUPS"
 CONF
 chmod 644 /etc/default/wifi-bridge
 
@@ -111,6 +117,8 @@ log "Installing bridge script, systemd units and sysctl"
 install -m 0755 "$FILES/usr/local/sbin/wifi-bridge.sh" /usr/local/sbin/wifi-bridge.sh
 install -m 0644 "$FILES/etc/systemd/system/wifi-bridge.service" /etc/systemd/system/
 install -m 0644 "$FILES/etc/systemd/system/wifi-bridge-dhcp-helper.service" /etc/systemd/system/
+install -m 0755 "$FILES/usr/local/sbin/wifi-bridge-bcast-relay.py" /usr/local/sbin/wifi-bridge-bcast-relay.py
+install -m 0644 "$FILES/etc/systemd/system/wifi-bridge-bcast-relay.service" /etc/systemd/system/
 install -m 0644 "$FILES/etc/sysctl.d/90-wifi-bridge.conf" /etc/sysctl.d/
 sysctl -q -p /etc/sysctl.d/90-wifi-bridge.conf
 
@@ -186,6 +194,12 @@ fi
 
 systemctl restart wifi-bridge.service
 systemctl restart wifi-bridge-dhcp-helper.service
+if [[ -n "$BCAST_RELAY_PORTS" ]]; then
+	systemctl enable wifi-bridge-bcast-relay.service
+	systemctl restart wifi-bridge-bcast-relay.service
+else
+	systemctl disable --now wifi-bridge-bcast-relay.service 2>/dev/null || true
+fi
 
 log "Done. Check with: sudo $REPO_DIR/status.sh"
 if [[ -n "${reboot_needed:-}" ]]; then

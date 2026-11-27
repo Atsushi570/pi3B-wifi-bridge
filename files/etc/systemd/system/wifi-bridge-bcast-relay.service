@@ -1,0 +1,14 @@
+[Unit]
+Description=Relay UDP broadcast/multicast discovery between wlan0 and eth0
+After=wifi-bridge.service
+Wants=wifi-bridge.service
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/default/wifi-bridge
+ExecStart=/usr/bin/python3 -u /usr/local/sbin/wifi-bridge-bcast-relay.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

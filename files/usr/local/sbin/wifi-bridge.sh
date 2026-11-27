@@ -8,6 +8,10 @@
 #   and installs /32 host routes for hosts it learns.
 # - Watches wlan0; when its address changes (new DHCP lease), re-applies
 #   the address and restarts parprouted and the DHCP relay.
+# - ARP-scans the subnet on eth0 after each parprouted start and every
+#   DOWNSTREAM_SCAN_INTERVAL seconds, so quiet hosts with static addresses
+#   are learned without waiting for them to send something.
+# - Switches back to the preferred (5GHz) profile after a fallback.
 set -uo pipefail
 
 WLAN_IF="${WLAN_IF:-wlan0}"
@@ -16,17 +20,38 @@ CHECK_INTERVAL="${CHECK_INTERVAL:-10}"
 UPLINK_CONN="${UPLINK_CONN:-}"
 UPLINK_BAND="${UPLINK_BAND:-}"
 UPLINK_RETRY_INTERVAL="${UPLINK_RETRY_INTERVAL:-600}"
+DOWNSTREAM_SCAN_INTERVAL="${DOWNSTREAM_SCAN_INTERVAL:-300}"
 RELAY_UNIT="wifi-bridge-dhcp-helper.service"
 
 parprouted_pid=""
 current_ip=""
 last_uplink_try=$(date +%s)
+last_scan=0
 
 log() { echo "wifi-bridge: $*"; }
 
 wlan_ip() {
 	ip -4 -o addr show dev "$WLAN_IF" scope global 2>/dev/null |
 		awk '{split($4, a, "/"); print a[1]; exit}'
+}
+
+wlan_cidr() {
+	ip -4 -o addr show dev "$WLAN_IF" scope global 2>/dev/null |
+		awk '{print $4; exit}'
+}
+
+# parprouted only proxies for hosts it has seen ARP from. Probing every
+# address of the upstream subnet on eth0 makes silent hosts reply, so they
+# are learned (and reachable from upstream) right away.
+scan_downstream() {
+	(( DOWNSTREAM_SCAN_INTERVAL > 0 )) || return 0
+	command -v arp-scan >/dev/null || return 0
+	local cidr found
+	cidr="$(wlan_cidr)"
+	[[ -n "$cidr" ]] || return 0
+	found="$(arp-scan --interface="$ETH_IF" --quiet --plain --retry=2 "$cidr" 2>/dev/null | wc -l)"
+	last_scan=$(date +%s)
+	log "scanned $cidr on $ETH_IF: $found host(s) answered"
 }
 
 stop_parprouted() {
@@ -43,6 +68,9 @@ start_parprouted() {
 	parprouted -d "$WLAN_IF" "$ETH_IF" >/dev/null 2>&1 &
 	parprouted_pid=$!
 	log "parprouted started (pid $parprouted_pid)"
+	# Give parprouted a moment to open its sockets before probing.
+	sleep 2
+	scan_downstream
 }
 
 apply_ip() {
@@ -120,6 +148,9 @@ while true; do
 	elif [[ -n "$current_ip" ]] && ! kill -0 "$parprouted_pid" 2>/dev/null; then
 		log "parprouted exited unexpectedly; restarting"
 		start_parprouted
+	elif [[ -n "$current_ip" ]] && (( DOWNSTREAM_SCAN_INTERVAL > 0 )) &&
+		(( $(date +%s) - last_scan >= DOWNSTREAM_SCAN_INTERVAL )); then
+		scan_downstream
 	fi
 	sleep "$CHECK_INTERVAL" &
 	wait $!
