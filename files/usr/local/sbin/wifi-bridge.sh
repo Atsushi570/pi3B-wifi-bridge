@@ -138,6 +138,21 @@ cleanup() {
 trap cleanup TERM INT
 
 ip link set "$ETH_IF" up
+
+# brcmfmac (Pi 3B+ / 4 built-in Wi-Fi) enables firmware ARP offload unless
+# the interface is promiscuous. The offload swallows ARP requests for
+# addresses other than the Pi's own, so upstream hosts intermittently fail
+# to resolve downstream hosts (seconds-long stalls, ARP FAILED every ~10s).
+# Promiscuous mode turns the offload off.
+ip link set "$WLAN_IF" promisc on
+# Let the kernel answer ARP on wlan0 for hosts routed via eth0 (the /32
+# routes parprouted installs), including unicast ARP probes that
+# parprouted does not answer. proxy_delay=0 replies to broadcasts at once.
+# Not enabled on eth0: there it would answer for every upstream address and
+# interfere with downstream hosts talking to each other.
+echo 1 > "/proc/sys/net/ipv4/conf/$WLAN_IF/proxy_arp"
+echo 0 > "/proc/sys/net/ipv4/neigh/$WLAN_IF/proxy_delay"
+
 log "watching $WLAN_IF -> $ETH_IF every ${CHECK_INTERVAL}s"
 
 while true; do
